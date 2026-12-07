@@ -7,7 +7,7 @@ from google import genai
 from google.genai import types
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+GEMINI_API_KEY = os.environ["6839418105"]
 
 bot = telebot.TeleBot(BOT_TOKEN)
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -27,6 +27,54 @@ SYSTEM_INSTRUCTION = """تۆ یاریدەدەرێکی زیرەک، دۆستان�
 
 user_chats = OrderedDict()
 chats_lock = threading.Lock()
+
+seen_users = set()
+total_messages = 0
+stats_lock = threading.Lock()
+
+
+def record_user(message):
+    global total_messages
+    user_id = getattr(getattr(message, "from_user", None), "id", None)
+    with stats_lock:
+        if user_id is not None:
+            seen_users.add(user_id)
+        total_messages += 1
+
+
+def get_stats_snapshot():
+    with stats_lock:
+        return len(seen_users), total_messages
+
+
+def is_unavailable_error(err):
+    msg = str(err)
+    return "503" in msg or "UNAVAILABLE" in msg or "high demand" in msg.lower()
+
+
+def send_chat_with_retry(chat, text, retries=3):
+    for attempt in range(retries):
+        try:
+            return chat.send_message(text)
+        except Exception as e:
+            if is_unavailable_error(e) and attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+
+
+def generate_content_with_retry(contents, retries=3):
+    for attempt in range(retries):
+        try:
+            return client.models.generate_content(
+                model=MODEL_NAME,
+                contents=contents,
+            )
+        except Exception as e:
+            if is_unavailable_error(e) and attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise
 
 
 def get_or_create_chat(chat_id):
@@ -66,6 +114,7 @@ def detect_image_mime(file_path):
 
 @bot.message_handler(commands=["start"])
 def send_welcome(message):
+    record_user(message)
     with chats_lock:
         user_chats.pop(message.chat.id, None)
     welcome_text = (
@@ -76,6 +125,7 @@ def send_welcome(message):
         "• خوێندنەوە و شیکردنەوەی وێنە\n"
         "• دروستکردنی وێنە: /image وەسفی وێنە\n"
         "• هەوڵدان بۆ دروستکردنی ڤیدیۆ: /video وەسفی ڤیدیۆ\n"
+        "• ئاماری بەکارهێنەران: /stats\n"
         "• گفتوگۆی نوێ: /new"
     )
     bot.reply_to(message, welcome_text)
@@ -83,13 +133,27 @@ def send_welcome(message):
 
 @bot.message_handler(commands=["new"])
 def new_chat(message):
+    record_user(message)
     with chats_lock:
         user_chats.pop(message.chat.id, None)
     bot.reply_to(message, "گفتوگۆیەکی نوێ دەستی پێ کرد.")
 
 
+@bot.message_handler(commands=["stats"])
+def cmd_stats(message):
+    record_user(message)
+    users_count, messages_count = get_stats_snapshot()
+    stats_text = (
+        "ئاماری ئەم ڕنەی بۆت:\n"
+        f"• ژمارەی بەکارهێنەرە جیاوازەکان: {users_count}\n"
+        f"• کۆی نامە تۆمارکراوەکان: {messages_count}"
+    )
+    bot.reply_to(message, stats_text)
+
+
 @bot.message_handler(commands=["image"])
 def cmd_generate_image(message):
+    record_user(message)
     prompt = message.text.replace("/image", "", 1).strip()
     if not prompt:
         bot.reply_to(message, "تکایە وەسفی وێنەکە بنووسە، بۆ نموونە:\n/image پشیلەیەکی زیرەک لە کتێبخانە")
@@ -130,6 +194,7 @@ def generate_and_send_image(message, prompt):
 
 @bot.message_handler(commands=["video"])
 def cmd_generate_video(message):
+    record_user(message)
     prompt = message.text.replace("/video", "", 1).strip()
     if not prompt:
         bot.reply_to(message, "تکایە وەسفی ڤیدیۆکە بنووسە، بۆ نموونە:\n/video دیمەنی خۆرئاوابوون لەسەر شاخ")
@@ -148,7 +213,7 @@ def generate_and_send_video(message, prompt):
             prompt=prompt,
         )
 
-        max_checks = 36  # تا ٦ خولەک چاوەڕێ دەکات
+        max_checks = 36
         checks = 0
         while not operation.done and checks < max_checks:
             time.sleep(10)
@@ -195,6 +260,7 @@ def generate_and_send_video(message, prompt):
 
 @bot.message_handler(content_types=["photo"])
 def handle_photo(message):
+    record_user(message)
     try:
         largest_photo = message.photo[-1]
         if largest_photo.file_size and largest_photo.file_size > MAX_FILE_BYTES:
@@ -215,22 +281,23 @@ def handle_photo(message):
         if caption:
             prompt_text += f"\nداواکاری بەکارهێنەر: {caption}"
 
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=[
-                types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
-                prompt_text,
-            ],
-        )
+        response = generate_content_with_retry([
+            types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+            prompt_text,
+        ])
 
         reply_text = response.text or "ببوورە، نەمتوانی بە باشی شیکاری بۆ وێنەکە بکەم."
         send_long_reply(message, reply_text)
     except Exception as e:
-        bot.reply_to(message, f"کێشەیەک لە کاتی خوێندنەوەی وێنەکەدا ڕوویدا: {e}")
+        if is_unavailable_error(e):
+            bot.reply_to(message, "سێرڤەری مۆدێلەکە لەم ساتەدا زۆر قەرەباڵغە، تکایە کەمێک دواتر هەوڵ بدەرەوە.")
+        else:
+            bot.reply_to(message, f"کێشەیەک لە کاتی خوێندنەوەی وێنەکەدا ڕوویدا: {e}")
 
 
 @bot.message_handler(content_types=["voice"])
 def handle_voice(message):
+    record_user(message)
     try:
         if message.voice.file_size and message.voice.file_size > MAX_FILE_BYTES:
             bot.reply_to(message, "قەبارەی ڤۆیسەکە زۆر گەورەیە (زیاترە لە 15MB).")
@@ -246,22 +313,23 @@ def handle_voice(message):
             "ئەگەر پرسیار کرا لە لایەن کێوە دروست کراویت بڵێ: لە لایەن گەنجێکی داهێنەری کورد بەڕێز داهێن حسین حمەکریم دروست کراوە لە بەرواری 6/12/2026."
         )
 
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=[
-                types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
-                prompt_text,
-            ],
-        )
+        response = generate_content_with_retry([
+            types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
+            prompt_text,
+        ])
 
         reply_text = response.text or "ببوورە، نەمتوانی بە باشی لە دەنگەکە تێبگەم."
         send_long_reply(message, reply_text)
     except Exception as e:
-        bot.reply_to(message, f"کێشەیەک لە کاتی گوێگرتن لە ڤۆیسەکە ڕوویدا: {e}")
+        if is_unavailable_error(e):
+            bot.reply_to(message, "سێرڤەری مۆدێلەکە لەم ساتەدا زۆر قەرەباڵغە، تکایە کەمێک دواتر هەوڵ بدەرەوە.")
+        else:
+            bot.reply_to(message, f"کێشەیەک لە کاتی گوێگرتن لە ڤۆیسەکە ڕوویدا: {e}")
 
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def handle_text(message):
+    record_user(message)
     text = (message.text or "").strip()
     if not text:
         return
@@ -286,11 +354,14 @@ def handle_text(message):
     try:
         bot.send_chat_action(message.chat.id, "typing")
         chat = get_or_create_chat(message.chat.id)
-        response = chat.send_message(text)
+        response = send_chat_with_retry(chat, text)
         reply_text = response.text or "ببوورە، هیچ وەڵامێک نەگەڕایەوە."
         send_long_reply(message, reply_text)
     except Exception as e:
-        bot.reply_to(message, f"کێشەیەک لە کاتی وەڵامدانەوەدا ڕوویدا: {e}")
+        if is_unavailable_error(e):
+            bot.reply_to(message, "سێرڤەری مۆدێلەکە لەم ساتەدا زۆر قەرەباڵغە، تکایە کەمێک دواتر هەوڵ بدەرەوە.")
+        else:
+            bot.reply_to(message, f"کێشەیەک لە کاتی وەڵامدانەوەدا ڕوویدا: {e}")
 
 
 bot.infinity_polling(skip_pending=True)
